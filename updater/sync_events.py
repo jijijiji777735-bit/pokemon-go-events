@@ -84,10 +84,21 @@ def event(url):
         start,end = stamp((y,m,d,h,i)),stamp((y2 or y,m2 or m,d2 or d,h2,i2))
         if end <= start: return None
         windows.append(dict(start=start.isoformat(),end=end.isoformat()))
+    debuts = []
     groups = {}
     facts = {}
     for heading, lines in p.sections.items():
         if not heading: continue
+        if '首度登場' in heading:
+            for line in lines:
+                for match in re.finditer(r'首度登場的(異色)?「([^」]+)」',line):
+                    name = match.group(2)
+                    route = re.search(r'透過「([^」]+)」遇見',line)
+                    entry = dict(name=name, shiny=bool(match.group(1)) or '異色' in heading,
+                                 method=route.group(1) if route else None)
+                    if entry not in debuts: debuts.append(entry)
+                    group = groups.setdefault(heading,[])
+                    if name not in group: group.append(name)
         if re.search('野外|地圖上遇見|團體戰|孵蛋|調查課題獎勵|首度登場|極巨對戰',heading):
             for line in lines:
                 category = heading
@@ -104,13 +115,13 @@ def event(url):
                         items = groups.setdefault(category,[])
                         if name not in items: items.append(name)
         if re.search('獎勵加碼|限定招式|活動加成',heading):
-            facts[heading] = [v for v in lines if len(v)<180 and re.search(r'倍|星星沙子|孵蛋|限定招式|階段|特殊招式|一般招式',v)]
+            facts[heading] = [v for v in lines if len(v)<180 and re.search(r'倍|星星沙子|孵蛋|限定招式|階段|特殊招式|一般招式|入場券|上限|機率|璀璨|遠距|XP|時間延長',v)]
     names = list(dict.fromkeys(n for items in groups.values() for n in items))
     summary = '／'.join(f'{h}：{"、".join(items[:3])}' for h,items in list(groups.items())[:2]) or next((v for lines in facts.values() for v in lines), '活動內容待核實')
     result = dict(id=url.rsplit('/',1)[-1], source=url,title=p.title,windows=windows,
                   start=windows[0]['start'],end=windows[0]['end'],scheduleReview=changed_schedule or len(windows)>1,
                   kind='社群日' if '社群日' in p.title else '活動',sourceType='官方公告')
-    for field,value in dict(summary=summary,pokemon=names,rosters=groups,bonuses=facts,cover=p.cover).items():
+    for field,value in dict(debuts=debuts,summary=summary,pokemon=names,rosters=groups,bonuses=facts,cover=p.cover).items():
         if value: result[field]=value
     return result
 
