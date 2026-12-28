@@ -1,7 +1,7 @@
 name: 同步官方活動
 on:
   push:
-    paths: ['.github/workflows/sync.yml']
+    paths: ['.github/workflows/sync.yml', 'updater/sync_events.py']
   workflow_dispatch:
   schedule:
     - cron: '17 */6 * * *'
