@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 from urllib.request import urlopen
+from urllib.error import HTTPError
+import time
 from urllib.parse import urljoin, urlsplit
 
 INDEX = 'https://pokemongo.com/zh-Hant/news'
@@ -55,6 +57,18 @@ class Page(HTMLParser):
             self.current = None
 
 def read(url):
+    for attempt in range(4):
+        try:
+            return read_once(url)
+        except HTTPError as error:
+            if error.code not in (429, 502, 503, 504) or attempt == 3:
+                raise
+            delay = error.headers.get('Retry-After', '')
+            if delay.isdigit() and int(delay) > 30:
+                raise
+            time.sleep(max(2 ** (attempt + 1), int(delay) if delay.isdigit() else 0))
+
+def read_once(url):
     with urlopen(url, timeout=25) as res:
         if urlsplit(res.url).hostname not in ('pokemongo.com','www.pokemongo.com') or res.headers.get_content_type() != 'text/html':
             raise ValueError('來源異常')
@@ -65,25 +79,66 @@ def read(url):
     page.feed(raw.decode('utf-8'))
     return page
 
-DATE = r'(\d{4})年(\d{1,2})月(\d{1,2})日'
-TIME = r'(\d{1,2}):(\d{2})'
-PERIOD = re.compile('台灣時間'+DATE+TIME+'[～~至](?:'+DATE+')?'+TIME)
+DATE = r'(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日(?:[（(][週星期一二三四五六日天]+[）)])?'
+TIME = r'(\d{1,2})[:：](\d{2})'
+PERIOD = re.compile(DATE + TIME + r'(?:～|~|至|到|－|—)(?:' + DATE + r')?' + TIME)
+ZONE = dt.timezone(dt.timedelta(hours=8))
+
+def parse_periods(page):
+    windows, deadlines = [], []
+    for heading, lines in page.sections.items():
+        for line in lines:
+            if not re.search('台灣時間|臺灣時間', line):
+                continue
+            compact = re.sub(r'\s+', '', line)
+            for match in PERIOD.finditer(compact):
+                y,m,d,h,i,y2,m2,d2,h2,i2 = match.groups()
+                if not y:
+                    continue
+                end_year = int(y2 or y)
+                if m2 and not y2 and int(m2) < int(m):
+                    end_year += 1
+                try:
+                    start = dt.datetime(*map(int,(y,m,d,h,i)),tzinfo=ZONE)
+                    end = dt.datetime(*map(int,(end_year,m2 or m,d2 or d,h2,i2)),tzinfo=ZONE)
+                except ValueError:
+                    continue
+                if end <= start:
+                    continue
+                window = dict(start=start.isoformat(),end=end.isoformat())
+                if re.search('領獎|領取|點數|加成|加碼|限定招式|進化期限', heading + line):
+                    window['heading'] = heading or '其他適用時段'
+                    target = deadlines
+                else:
+                    target = windows
+                if window not in target:
+                    target.append(window)
+    return sorted(windows,key=lambda w:w['start']), deadlines
+
 def event(url):
     p = read(url)
-    periods = [m for line in p.paragraphs if (m := PERIOD.fullmatch(re.sub(r'\s+','',line)))]
-    changed_schedule = any(word in p.title for word in ('取消','延期')) or any(
-        phrase in line for line in p.paragraphs for phrase in ('活動取消','取消活動','活動延期','活動將延期'))
-    periods = list(dict.fromkeys(m.groups() for m in periods))
-    if not p.title or not periods:
-        return dict(source=url, scheduleReview=True) if changed_schedule else None
-    zone = dt.timezone(dt.timedelta(hours=8))
-    windows = []
-    for y,m,d,h,i,y2,m2,d2,h2,i2 in periods:
-        def stamp(parts):
-            return dt.datetime(*map(int,parts),tzinfo=zone)
-        start,end = stamp((y,m,d,h,i)),stamp((y2 or y,m2 or m,d2 or d,h2,i2))
-        if end <= start: return None
-        windows.append(dict(start=start.isoformat(),end=end.isoformat()))
+    if not p.title:
+        return None
+    notice = re.compile(r'(?:活動|對戰日|社群日|團體戰日).{0,12}(?:取消|延期|延後舉行)|(?:取消|延期舉行).{0,6}(?:活動|對戰日|社群日)')
+    evidence = [s for s in [p.title, *p.paragraphs] if notice.search(s)]
+    if any(w in p.title for w in ('取消','延期','延後舉行')) and p.title not in evidence:
+        evidence.insert(0,p.title)
+    changed_schedule = bool(evidence)
+    change = {}
+    if evidence:
+        # 未確認影響地區時，保留原時間與證據，交由人工判讀。
+        status = '待核實異動範圍'
+        # 僅接受獨立、肯定陳述；排除假設句、局部地區及其他活動。
+        for sentence in evidence:
+            match = re.fullmatch(r'(?:本活動|此次活動)(?:在|於)?(全球|台灣|臺灣)(?:地區)?(?:場次)?(?:已|將)?(取消|延期|延後舉行)[。！!]?', sentence.strip())
+            if match:
+                status = '取消' if match[2] == '取消' else '延期'
+                change['scheduleScope'] = '全球' if match[1] == '全球' else '台灣'
+                break
+        change['scheduleNotice'] = dict(status=status,evidence=evidence,source=url)
+    windows, deadlines = parse_periods(p)
+    if not windows:
+        return dict(source=url,title=p.title,scheduleReview=True,**change) if evidence else None
     debuts = []
     groups = {}
     facts = {}
@@ -121,6 +176,8 @@ def event(url):
     result = dict(id=url.rsplit('/',1)[-1], source=url,title=p.title,windows=windows,
                   start=windows[0]['start'],end=windows[0]['end'],scheduleReview=changed_schedule or len(windows)>1,
                   kind='社群日' if '社群日' in p.title else '活動',sourceType='官方公告')
+    result.update(change)
+    if deadlines: result['deadlineWindows'] = deadlines
     for field,value in dict(debuts=debuts,summary=summary,pokemon=names,rosters=groups,bonuses=facts,cover=p.cover).items():
         if value: result[field]=value
     return result
@@ -131,11 +188,14 @@ if __name__=='__main__':
     previous = json.loads(OUT.read_text()) if OUT.exists() else {}
     old = previous.get('records',[])
     records = {r['source']:r for r in old}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         verified = [r for r in pool.map(event,sorted(links)) if r]
     if not verified: raise ValueError('未確認任何活動，保留舊檔')
+    notices = {item['source']:item for item in previous.get('pendingScheduleNotices',[])}
     for row in verified:
         prior = records.get(row['source'], {})
+        if row.get('scheduleNotice'):
+            notices[row['source']] = row['scheduleNotice']
         if not prior and not row.get('start'): continue
         merged = dict(prior)
         if not prior.get('summary') and not prior.get('pokemon') or prior.get('parserVersion') == 2: merged['parserVersion'] = 2
@@ -144,8 +204,8 @@ if __name__=='__main__':
             if key not in prior.get('lockedFields',[]): merged[key] = value
         records[row['source']] = merged
     now = dt.datetime.now(dt.timezone.utc).isoformat()
-    changed = list(records.values()) != old
+    changed = list(records.values()) != old or list(notices.values()) != previous.get('pendingScheduleNotices',[])
     temp=OUT.with_suffix('.tmp')
-    temp.write_text(json.dumps(dict(checked=now,lastSuccessfulSync=now,modified=now if changed else previous.get('modified'),records=list(records.values())),ensure_ascii=False))
+    temp.write_text(json.dumps(dict(pendingScheduleNotices=list(notices.values()),checked=now,lastSuccessfulSync=now,modified=now if changed else previous.get('modified'),records=list(records.values())),ensure_ascii=False))
     temp.replace(OUT)
     print('官方目錄',len(links),'可確認時段',len(verified))
